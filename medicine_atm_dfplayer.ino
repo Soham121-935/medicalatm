@@ -2,6 +2,12 @@
 #include <SPI.h>
 #include <HardwareSerial.h>
 #include <DFRobotDFPlayerMini.h>
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
+#include <ArduinoJson.h>
+#include <qrcode.h>
+#include "input/device_config.h"
 
 TFT_eSPI tft = TFT_eSPI();
 
@@ -69,12 +75,10 @@ const char* medicine[] = {
   "ORS"
 };
 
-const char* price[] = {
-  "Rs. 50",
-  "Rs. 80",
-  "Rs. 35",
-  "Rs. 25"
-};
+long pricePaise[] = { 5000, 8000, 3500, 2500 };
+
+const char* medicineId[] = { "para-500", "cet-10", "vit-c", "ors" };
+const char* medicineSku[] = { "MED-001", "MED-002", "MED-003", "MED-004" };
 
 int stock[] = {12, 8, 15, 6};
 
@@ -98,6 +102,137 @@ enum Page {
 };
 
 Page currentPage = HOME;
+
+// ========================================
+// MEDI•MATE CLOUD CONNECTION
+// Set these values locally. Never commit real Wi-Fi or device credentials.
+// The API host must be the deployed HTTPS origin (no trailing slash).
+// ========================================
+const char* WIFI_SSID = ATM_WIFI_SSID;
+const char* WIFI_PASSWORD = ATM_WIFI_PASSWORD;
+const char* API_BASE_URL = ATM_API_BASE_URL;
+const char* DEVICE_ID = ATM_DEVICE_ID;
+const char* DEVICE_API_TOKEN = ATM_DEVICE_API_TOKEN;
+const char* SERVER_ROOT_CA = ATM_SERVER_ROOT_CA;
+String activeOrderId = "";
+String activePaymentUrl = "";
+bool paymentReceived = false;
+unsigned long lastCloudPoll = 0;
+unsigned long lastWifiAttempt = 0;
+const unsigned long cloudPollInterval = 4000;
+const unsigned long wifiRetryInterval = 10000;
+void drawCurrentPage();
+
+bool createCloudOrder();
+void pollCloudState();
+void maintainWifi();
+String formatPrice(int index) {
+  return String("Rs. ") + String(pricePaise[index] / 100) + "." +
+         (pricePaise[index] % 100 < 10 ? "0" : "") + String(pricePaise[index] % 100);
+}
+
+void drawRealQr(const String& text) {
+  if (text.length() == 0) return;
+  const uint8_t version = 8;
+  uint8_t qrData[512];
+  QRCode qr;
+  qrcode_initText(&qr, qrData, version, ECC_LOW, text.c_str());
+  const int moduleSize = 2;
+  const int qrPixels = qr.size * moduleSize;
+  const int left = (INVENTORY_W - qrPixels) / 2;
+  const int top = 105;
+  tft.fillRect(left - 4, top - 4, qrPixels + 8, qrPixels + 8, WHITE);
+  for (uint8_t y = 0; y < qr.size; y++) {
+    for (uint8_t x = 0; x < qr.size; x++) {
+      if (qrcode_getModule(&qr, x, y)) {
+        tft.fillRect(left + x * moduleSize, top + y * moduleSize,
+                     moduleSize, moduleSize, BLACK);
+      }
+    }
+  }
+}
+
+void maintainWifi() {
+  if (WiFi.status() == WL_CONNECTED) return;
+  unsigned long now = millis();
+  if (now - lastWifiAttempt >= wifiRetryInterval) {
+    lastWifiAttempt = now;
+    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+    Serial.println("Connecting to configured Wi-Fi...");
+  }
+}
+
+bool createCloudOrder() {
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("Cannot create payment QR: Wi-Fi is offline");
+    playAnnouncement(14);
+    return false;
+  }
+  WiFiClientSecure client;
+  client.setCACert(SERVER_ROOT_CA);
+  HTTPClient http;
+  http.setTimeout(4500);
+  String url = String(API_BASE_URL) + "/api/device/orders";
+  if (!http.begin(client, url)) return false;
+  http.addHeader("Content-Type", "application/json");
+  http.addHeader("X-Device-Token", DEVICE_API_TOKEN);
+  String payload = String("{\"itemId\":\"") + medicineId[selectedMedicine] + "\",\"quantity\":1}";
+  int status = http.POST(payload);
+  String response = http.getString();
+  http.end();
+  if (status != HTTP_CODE_CREATED) {
+    Serial.printf("Cloud order failed: HTTP %d\n", status);
+    playAnnouncement(8);
+    return false;
+  }
+  DynamicJsonDocument doc(2048);
+  if (deserializeJson(doc, response)) return false;
+  activeOrderId = doc["orderId"].as<String>();
+  activePaymentUrl = doc["payUrl"].as<String>();
+  paymentReceived = false;
+  Serial.println("Payment QR created for order " + activeOrderId);
+  return activePaymentUrl.length() > 0;
+}
+
+void pollCloudState() {
+  if (WiFi.status() != WL_CONNECTED) return;
+  WiFiClientSecure client;
+  client.setCACert(SERVER_ROOT_CA);
+  HTTPClient http;
+  http.setTimeout(3500);
+  String url = String(API_BASE_URL) + "/api/device/state?deviceId=" + DEVICE_ID + "&firmware=1.0.0";
+  if (!http.begin(client, url)) return;
+  http.addHeader("X-Device-Token", DEVICE_API_TOKEN);
+  int status = http.GET();
+  String response = http.getString();
+  http.end();
+  if (status != HTTP_CODE_OK) return;
+  DynamicJsonDocument doc(4096);
+  if (deserializeJson(doc, response)) return;
+  for (JsonObject item : doc["inventory"].as<JsonArray>()) {
+    const char* sku = item["sku"] | "";
+    for (int i = 0; i < MEDICINE_COUNT; i++) {
+      if (strcmp(sku, medicineSku[i]) == 0) {
+        stock[i] = item["stock"] | stock[i];
+        pricePaise[i] = item["price_paise"] | pricePaise[i];
+      }
+    }
+  }
+  JsonObject command = doc["dispense"];
+  if (!command.isNull() && !paymentReceived) {
+    activeOrderId = command["orderId"].as<String>();
+    const char* commandItemId = command["itemId"] | "";
+    for (int i = 0; i < MEDICINE_COUNT; i++) {
+      if (strcmp(commandItemId, medicineId[i]) == 0) selectedMedicine = i;
+    }
+    paymentReceived = true;
+    currentPage = ORDER_STATUS;
+    playAnnouncement(4);
+    drawCurrentPage();
+    Serial.println("Payment verified; dispense command received.");
+    Serial.println("Actuator confirmation is required before reporting dispense complete.");
+  }
+}
 
 // ========================================
 // DEBOUNCE CONFIGURATION
@@ -360,7 +495,7 @@ void drawDetailsPage() {
   tft.print("PRICE: ");
 
   tft.setTextColor(GREEN);
-  tft.print(price[selectedMedicine]);
+  tft.print(formatPrice(selectedMedicine));
 
   // Stock
   tft.setTextColor(WHITE);
@@ -400,35 +535,23 @@ void drawPaymentPage() {
   tft.setTextColor(GREEN);
 
   tft.setCursor(65, 78);
-  tft.print(price[selectedMedicine]);
+  tft.print(formatPrice(selectedMedicine));
 
-  // QR placeholder
-  tft.fillRoundRect(65, 112, 110, 110, 5, WHITE);
-
-  // Decorative QR-style pattern
-  tft.fillRect(75, 122, 25, 25, BLACK);
-  tft.fillRect(79, 126, 17, 17, WHITE);
-  tft.fillRect(83, 130, 9, 9, BLACK);
-
-  tft.fillRect(140, 122, 25, 25, BLACK);
-  tft.fillRect(144, 126, 17, 17, WHITE);
-  tft.fillRect(148, 130, 9, 9, BLACK);
-
-  tft.fillRect(75, 187, 25, 25, BLACK);
-  tft.fillRect(79, 191, 17, 17, WHITE);
-  tft.fillRect(83, 195, 9, 9, BLACK);
-
-  tft.fillRect(115, 130, 7, 7, BLACK);
-  tft.fillRect(125, 150, 7, 7, BLACK);
-  tft.fillRect(110, 170, 7, 7, BLACK);
-  tft.fillRect(130, 185, 7, 7, BLACK);
-  tft.fillRect(155, 165, 7, 7, BLACK);
+  // A real order URL returned by the server, not a decorative/demo QR.
+  if (activePaymentUrl.length() > 0) {
+    drawRealQr(activePaymentUrl);
+  } else {
+    tft.setTextColor(YELLOW);
+    tft.setTextSize(1);
+    tft.setCursor(43, 150);
+    tft.print("CONNECTING TO SERVER...");
+  }
 
   tft.setTextColor(YELLOW);
   tft.setTextSize(1);
 
-  tft.setCursor(75, 228);
-  tft.print("DEMO QR - NOT PAYABLE");
+  tft.setCursor(70, 228);
+  tft.print("SCAN TO PAY SECURELY");
 }
 
 // ========================================
@@ -449,19 +572,19 @@ void drawOrderStatusPage() {
   tft.setTextSize(2);
 
   tft.setCursor(40, 135);
-  tft.print("PAYMENT");
+  tft.print(paymentReceived ? "PAYMENT" : "PAYMENT");
 
   tft.setCursor(40, 160);
-  tft.print("PENDING");
+  tft.print(paymentReceived ? "RECEIVED" : "PENDING");
 
   tft.setTextColor(WHITE);
   tft.setTextSize(1);
 
   tft.setCursor(20, 195);
-  tft.print("Awaiting verification.");
+  tft.print(paymentReceived ? "Payment verified; order queued." : "Awaiting verification.");
 
   tft.setCursor(20, 215);
-  tft.print("No medicine dispensed.");
+  tft.print(paymentReceived ? "Actuator must be configured." : "No medicine dispensed yet.");
 }
 
 // ========================================
@@ -526,15 +649,17 @@ void submitAction() {
 
     case DETAILS:
 
-      currentPage = PAYMENT;
-      playAnnouncement(3); // Scan the QR code to complete payment.
+      if (createCloudOrder()) {
+        currentPage = PAYMENT;
+        playAnnouncement(3); // Scan the live QR to complete payment.
+      }
       break;
 
     case PAYMENT:
 
-      currentPage = ORDER_STATUS;
-
-      Serial.println("PAYMENT NOT VERIFIED");
+      // The touchscreen cannot approve payment. Wait for a captured payment
+      // command from the server; only the device polling API advances this flow.
+      Serial.println("WAITING FOR SERVER PAYMENT VERIFICATION");
       playAnnouncement(9); // Wait while payment is verified.
       break;
 
@@ -543,6 +668,9 @@ void submitAction() {
       currentPage = HOME;
       selectedMedicine = 0;
       firstVisible = 0;
+      activeOrderId = "";
+      activePaymentUrl = "";
+      paymentReceived = false;
       playAnnouncement(10); // Thank you for using Medicine ATM.
       break;
   }
@@ -574,6 +702,8 @@ void backAction() {
     case PAYMENT:
 
       currentPage = DETAILS;
+      activeOrderId = "";
+      activePaymentUrl = "";
       break;
 
     case ORDER_STATUS:
@@ -652,6 +782,10 @@ void setup() {
 
   currentPage = HOME;
 
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  lastWifiAttempt = millis();
   drawCurrentPage();
 
   Serial.println("========================");
@@ -708,4 +842,10 @@ void loop() {
   previousDown = down;
   previousSubmit = submit;
   previousBack = back;
+
+  maintainWifi();
+  if (currentTime - lastCloudPoll >= cloudPollInterval) {
+    lastCloudPoll = currentTime;
+    pollCloudState();
+  }
 }
