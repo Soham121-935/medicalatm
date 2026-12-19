@@ -2,5 +2,9 @@ node_modules/
 .env
 .env.*
 !.env.example
+data/*.sqlite
+data/*.sqlite-shm
+data/*.sqlite-wal
+input/device_config.local.h
 npm-debug.log*
 .DS_Store

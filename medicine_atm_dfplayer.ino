@@ -7,6 +7,7 @@
 #include <HTTPClient.h>
 #include <ArduinoJson.h>
 #include <qrcode.h>
+#include "input/device_config.h"
 
 TFT_eSPI tft = TFT_eSPI();
 
@@ -107,15 +108,12 @@ Page currentPage = HOME;
 // Set these values locally. Never commit real Wi-Fi or device credentials.
 // The API host must be the deployed HTTPS origin (no trailing slash).
 // ========================================
-const char* WIFI_SSID = "YOUR_WIFI_SSID";
-const char* WIFI_PASSWORD = "YOUR_WIFI_PASSWORD";
-const char* API_BASE_URL = "https://YOUR_PUBLIC_HOST";
-const char* DEVICE_ID = "atm-pune-01";
-const char* DEVICE_API_TOKEN = "REPLACE_WITH_DEVICE_API_TOKEN";
-// Paste the PEM root certificate for your HTTPS host. Do not use setInsecure().
-const char* SERVER_ROOT_CA = R"CERT(-----BEGIN CERTIFICATE-----
-PASTE_YOUR_SERVER_ROOT_CA_PEM_HERE
------END CERTIFICATE-----)CERT";
+const char* WIFI_SSID = ATM_WIFI_SSID;
+const char* WIFI_PASSWORD = ATM_WIFI_PASSWORD;
+const char* API_BASE_URL = ATM_API_BASE_URL;
+const char* DEVICE_ID = ATM_DEVICE_ID;
+const char* DEVICE_API_TOKEN = ATM_DEVICE_API_TOKEN;
+const char* SERVER_ROOT_CA = ATM_SERVER_ROOT_CA;
 String activeOrderId = "";
 String activePaymentUrl = "";
 bool paymentReceived = false;

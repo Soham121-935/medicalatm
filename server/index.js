@@ -1,329 +1,190 @@
+import 'dotenv/config';
 import express from 'express';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import fs from 'node:fs';
 import crypto from 'node:crypto';
-import Razorpay from 'razorpay';
-import { createClient } from '@supabase/supabase-js';
+import { fileURLToPath } from 'node:url';
+import Database from 'better-sqlite3';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
 app.set('trust proxy', 1);
 const port = Number(process.env.PORT || 3000);
-const supabaseUrl = process.env.SUPABASE_URL;
-const supabaseServiceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
-const db = supabaseUrl && supabaseServiceKey
-  ? createClient(supabaseUrl, supabaseServiceKey, { auth: { persistSession: false } })
-  : null;
-const razorpay = process.env.RAZORPAY_KEY_ID && process.env.RAZORPAY_KEY_SECRET
-  ? new Razorpay({ key_id: process.env.RAZORPAY_KEY_ID, key_secret: process.env.RAZORPAY_KEY_SECRET })
-  : null;
-const isDemoPayment = !razorpay && process.env.DEMO_PAYMENTS !== 'false' && process.env.NODE_ENV !== 'production';
-const isMemoryMode = !db;
+const deviceId = process.env.DEVICE_ID || 'atm-pune-01';
+const databasePath = path.resolve(process.env.ATM_DB_PATH || path.join(__dirname, '../data/medicine-atm.sqlite'));
+fs.mkdirSync(path.dirname(databasePath), { recursive: true });
+const db = new Database(databasePath);
+db.pragma('journal_mode = WAL');
+db.pragma('foreign_keys = ON');
+db.exec(`
+  CREATE TABLE IF NOT EXISTS inventory (
+    id TEXT PRIMARY KEY, name TEXT NOT NULL, category TEXT NOT NULL DEFAULT 'Medicine',
+    sku TEXT NOT NULL UNIQUE, price_paise INTEGER NOT NULL CHECK(price_paise > 0),
+    stock INTEGER NOT NULL DEFAULT 0 CHECK(stock >= 0), min_stock INTEGER NOT NULL DEFAULT 0 CHECK(min_stock >= 0),
+    active INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0,1)), updated_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS devices (
+    device_id TEXT PRIMARY KEY, name TEXT NOT NULL, last_seen_at TEXT, firmware TEXT
+  );
+  CREATE TABLE IF NOT EXISTS orders (
+    id TEXT PRIMARY KEY, item_id TEXT NOT NULL REFERENCES inventory(id), quantity INTEGER NOT NULL CHECK(quantity BETWEEN 1 AND 5),
+    amount_paise INTEGER NOT NULL CHECK(amount_paise > 0), status TEXT NOT NULL DEFAULT 'awaiting_payment',
+    payment_provider TEXT NOT NULL DEFAULT 'demo', payment_id TEXT UNIQUE, device_id TEXT NOT NULL REFERENCES devices(device_id),
+    created_at TEXT NOT NULL, paid_at TEXT
+  );
+  CREATE INDEX IF NOT EXISTS orders_created_idx ON orders(created_at DESC);
+  CREATE TABLE IF NOT EXISTS dispense_commands (
+    id TEXT PRIMARY KEY, order_id TEXT NOT NULL UNIQUE REFERENCES orders(id), device_id TEXT NOT NULL REFERENCES devices(device_id),
+    item_id TEXT NOT NULL REFERENCES inventory(id), quantity INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
+    result_message TEXT, created_at TEXT NOT NULL, sent_at TEXT, completed_at TEXT
+  );
+`);
+const now = () => new Date().toISOString();
+const makeId = () => crypto.randomUUID();
+const seed = [
+  { id:'para-500', name:'Paracetamol 500 mg', category:'Pain relief', sku:'MED-001', price_paise:5000, stock:12, min_stock:5 },
+  { id:'cet-10', name:'Cetirizine 10 mg', category:'Allergy', sku:'MED-002', price_paise:8000, stock:8, min_stock:4 },
+  { id:'vit-c', name:'Vitamin C', category:'Supplements', sku:'MED-003', price_paise:3500, stock:15, min_stock:6 },
+  { id:'ors', name:'ORS sachet', category:'Hydration', sku:'MED-004', price_paise:2500, stock:6, min_stock:5 },
+];
+if (db.prepare('SELECT count(*) AS n FROM inventory').get().n === 0) {
+  const insert = db.prepare('INSERT INTO inventory (id,name,category,sku,price_paise,stock,min_stock,updated_at) VALUES (@id,@name,@category,@sku,@price_paise,@stock,@min_stock,@updated_at)');
+  const seedTransaction = db.transaction(() => seed.forEach(item => insert.run({ ...item, updated_at: now() })));
+  seedTransaction();
+}
+db.prepare('INSERT OR IGNORE INTO devices(device_id,name) VALUES (?,?)').run(deviceId, 'Pune · Main unit');
+
 const adminPassword = process.env.ADMIN_PASSWORD;
 const sessionSecret = process.env.ADMIN_SESSION_SECRET;
-const loginAttempts = new Map();
-
-const seedInventory = [
-  { id: 'para-500', name: 'Paracetamol 500 mg', category: 'Pain relief', price_paise: 5000, stock: 12, min_stock: 5, sku: 'MED-001', active: true },
-  { id: 'cet-10', name: 'Cetirizine 10 mg', category: 'Allergy', price_paise: 8000, stock: 8, min_stock: 4, sku: 'MED-002', active: true },
-  { id: 'vit-c', name: 'Vitamin C', category: 'Supplements', price_paise: 3500, stock: 15, min_stock: 6, sku: 'MED-003', active: true },
-  { id: 'ors', name: 'ORS sachet', category: 'Hydration', price_paise: 2500, stock: 6, min_stock: 5, sku: 'MED-004', active: true },
-];
-const memory = {
-  inventory: seedInventory.map((item) => ({ ...item, updated_at: new Date().toISOString() })),
-  orders: [],
-  device: { device_id: process.env.DEVICE_ID || 'atm-pune-01', name: 'Pune · Main unit', online: false, last_seen_at: null, firmware: '0.1.0', created_at: new Date().toISOString() },
-  commands: [],
-};
-const nowIso = () => new Date().toISOString();
-const id = () => crypto.randomUUID();
-const money = (paise) => `₹${(paise / 100).toFixed(2)}`;
-
-async function all(table, query = (q) => q) {
-  if (!db) return null;
-  const { data, error } = await query(db.from(table).select('*'));
-  if (error) throw new Error(error.message);
-  return data;
-}
-async function inventoryList() {
-  if (!db) return memory.inventory;
-  return (await all('inventory', (q) => q.order('name'))).map((item) => ({ ...item, price_paise: Number(item.price_paise) }));
-}
-async function orderList(limit = 20) {
-  if (!db) return memory.orders.slice(0, limit).map((o) => ({ ...o, inventory: memory.inventory.find((i) => i.id === o.item_id) }));
-  const { data, error } = await db.from('orders').select('*, inventory(name, sku)').order('created_at', { ascending: false }).limit(limit);
-  if (error) throw new Error(error.message);
-  return data;
-}
-async function findOrder(orderId) {
-  if (!db) return memory.orders.find((o) => o.id === orderId) || null;
-  const { data, error } = await db.from('orders').select('*').eq('id', orderId).maybeSingle();
-  if (error) throw new Error(error.message);
-  return data;
-}
-async function createOrder(item, quantity) {
-  const order = {
-    id: id(), item_id: item.id, item_name: item.name, quantity,
-    amount_paise: Number(item.price_paise) * quantity,
-    status: 'awaiting_payment', payment_provider: razorpay ? 'razorpay' : 'demo',
-    payment_id: null, created_at: nowIso(), paid_at: null, device_id: memory.device.device_id,
-  };
-  if (!db) memory.orders.unshift(order);
-  else {
-    const { error } = await db.from('orders').insert({ id: order.id, item_id: item.id, quantity, amount_paise: order.amount_paise, status: order.status, payment_provider: order.payment_provider, device_id: order.device_id });
-    if (error) throw new Error(error.message);
-  }
-  return order;
-}
-async function finalizePayment(orderId, paymentId) {
-  if (db) {
-    const { data, error } = await db.rpc('complete_paid_order', { p_order_id: orderId, p_payment_id: paymentId });
-    if (error) throw new Error(error.message);
-    return data;
-  }
-  const order = memory.orders.find((o) => o.id === orderId);
-  if (!order) throw new Error('Order not found');
-  if (order.status === 'paid' || order.status === 'dispensing' || order.status === 'completed') return order;
-  const item = memory.inventory.find((i) => i.id === order.item_id);
-  if (!item || item.stock < order.quantity) {
-    order.status = 'payment_review';
-    throw new Error('Payment received but stock changed; please contact the operator.');
-  }
-  item.stock -= order.quantity;
-  item.updated_at = nowIso();
-  order.status = 'paid';
-  order.payment_id = paymentId;
-  order.paid_at = nowIso();
-  memory.commands.unshift({ id: id(), order_id: order.id, device_id: order.device_id, item_id: item.id, quantity: order.quantity, status: 'pending', created_at: nowIso() });
-  return order;
-}
-async function setOrderStatus(orderId, status) {
-  if (!db) {
-    const order = memory.orders.find((o) => o.id === orderId);
-    if (order) order.status = status;
-    return order;
-  }
-  const { data, error } = await db.from('orders').update({ status }).eq('id', orderId).select().single();
-  if (error) throw new Error(error.message);
-  return data;
-}
-
-function asyncRoute(fn) { return (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next); }
-function safeEqual(actual, expected) {
-  const a = Buffer.from(String(actual));
-  const b = Buffer.from(String(expected));
+const attempts = new Map();
+const safeEqual = (left, right) => {
+  const a = Buffer.from(String(left)); const b = Buffer.from(String(right));
   return a.length === b.length && crypto.timingSafeEqual(a, b);
-}
-function deviceAuthorized(req, res) {
-  const expected = process.env.DEVICE_API_TOKEN;
-  if (!expected && process.env.NODE_ENV === 'production') { res.status(503).json({ error: 'Device API token is not configured.' }); return false; }
-  if (!expected) return true;
-  if (!safeEqual(req.get('x-device-token') || '', expected)) { res.status(401).json({ error: 'Invalid device token' }); return false; }
-  return true;
-}
-function validAdminSession(req) {
+};
+function validAdmin(req) {
   if (!adminPassword && process.env.NODE_ENV !== 'production') return true;
   if (!adminPassword || !sessionSecret) return false;
-  const cookie = (req.headers.cookie || '').split(';').map((part) => part.trim()).find((part) => part.startsWith('atm_admin='))?.slice('atm_admin='.length);
-  if (!cookie) return false;
-  const [expires, signature] = cookie.split('.');
-  if (!expires || !signature || Number(expires) < Date.now()) return false;
-  const expected = crypto.createHmac('sha256', sessionSecret).update(expires).digest('hex');
-  return safeEqual(signature, expected);
+  const token = (req.headers.cookie || '').split(';').map(x => x.trim()).find(x => x.startsWith('atm_admin='))?.slice(10);
+  if (!token) return false;
+  const [expires, signature] = token.split('.');
+  const expected = crypto.createHmac('sha256', sessionSecret).update(expires || '').digest('hex');
+  return Number(expires) > Date.now() && safeEqual(signature || '', expected);
 }
 function requireAdmin(req, res, next) {
   if (!adminPassword && process.env.NODE_ENV !== 'production') return next();
-  if (!adminPassword || !sessionSecret) return res.status(503).json({ error: 'Set ADMIN_PASSWORD and ADMIN_SESSION_SECRET before enabling the production dashboard.' });
-  if (!validAdminSession(req)) return res.status(401).json({ error: 'Please sign in to the operator console.' });
+  if (!adminPassword || !sessionSecret) return res.status(503).json({ error:'Set ADMIN_PASSWORD and ADMIN_SESSION_SECRET for production.' });
+  if (!validAdmin(req)) return res.status(401).json({ error:'Sign in to manage the dispenser.' });
   next();
 }
+function requireDevice(req, res) {
+  const token = process.env.DEVICE_API_TOKEN;
+  if (!token && process.env.NODE_ENV === 'production') { res.status(503).json({ error:'Set DEVICE_API_TOKEN for production.' }); return false; }
+  if (token && !safeEqual(req.get('x-device-token') || '', token)) { res.status(401).json({ error:'Invalid device token.' }); return false; }
+  return true;
+}
+function asyncRoute(handler) { return (req,res,next) => Promise.resolve(handler(req,res,next)).catch(next); }
+function readItem(id) { return db.prepare('SELECT * FROM inventory WHERE id=?').get(id); }
+function readOrder(id) {
+  return db.prepare(`SELECT o.*, i.name AS item_name, i.sku AS item_sku FROM orders o JOIN inventory i ON i.id=o.item_id WHERE o.id=?`).get(id);
+}
+function createOrder(itemId, quantity) {
+  const item = readItem(itemId);
+  if (!item || !item.active) throw Object.assign(new Error('Medicine is not available.'), { status:404 });
+  if (item.stock < quantity) throw Object.assign(new Error('Not enough units in stock.'), { status:409 });
+  const order = { id:makeId(), item_id:item.id, quantity, amount_paise:item.price_paise*quantity, status:'awaiting_payment', payment_provider:'demo', payment_id:null, device_id:deviceId, created_at:now(), paid_at:null };
+  db.prepare('INSERT INTO orders(id,item_id,quantity,amount_paise,status,payment_provider,device_id,created_at) VALUES (@id,@item_id,@quantity,@amount_paise,@status,@payment_provider,@device_id,@created_at)').run(order);
+  return { ...order, item_name:item.name };
+}
+const payDemoOrder = db.transaction((orderId) => {
+  const order = db.prepare('SELECT * FROM orders WHERE id=?').get(orderId);
+  if (!order) throw Object.assign(new Error('Order not found.'), { status:404 });
+  if (['paid','dispensing','completed'].includes(order.status)) return readOrder(orderId);
+  if (order.status !== 'awaiting_payment') throw Object.assign(new Error('This order cannot be paid.'), { status:409 });
+  const item = readItem(order.item_id);
+  if (!item || !item.active || item.stock < order.quantity) throw Object.assign(new Error('Stock changed. Please start a new order from the LCD.'), { status:409 });
+  const paymentId = `demo_${makeId()}`;
+  const paidAt = now();
+  db.prepare('UPDATE inventory SET stock=stock-@quantity, updated_at=@paidAt WHERE id=@itemId').run({ quantity:order.quantity, paidAt, itemId:order.item_id });
+  db.prepare("UPDATE orders SET status='paid', payment_id=?, paid_at=? WHERE id=?").run(paymentId, paidAt, orderId);
+  db.prepare("INSERT INTO dispense_commands(id,order_id,device_id,item_id,quantity,status,created_at) VALUES (?,?,?,?,?,'pending',?)").run(makeId(), order.id, order.device_id, order.item_id, order.quantity, paidAt);
+  return readOrder(orderId);
+});
 
-// Preserve the exact webhook body for Razorpay signature verification.
-app.post('/api/payments/webhook', express.raw({ type: 'application/json' }), asyncRoute(async (req, res) => {
-  const secret = process.env.RAZORPAY_WEBHOOK_SECRET;
-  if (!secret) return res.status(503).send('Webhook secret is not configured');
-  const signature = req.get('x-razorpay-signature') || '';
-  const expected = crypto.createHmac('sha256', secret).update(req.body).digest('hex');
-  if (!safeEqual(signature, expected)) return res.status(400).send('Invalid signature');
-  const event = JSON.parse(req.body.toString('utf8'));
-  if (event.event === 'payment.captured') {
-    const payment = event.payload?.payment?.entity;
-    const orderId = payment?.notes?.atm_order_id;
-    const order = orderId ? await findOrder(orderId) : null;
-    if (order && payment.status === 'captured' && payment.currency === 'INR' && Number(payment.amount) === Number(order.amount_paise) && payment.order_id === order.razorpay_order_id) {
-      await finalizePayment(orderId, payment.id);
-    }
-  }
-  res.json({ received: true });
-}));
-app.use(express.json({ limit: '32kb' }));
+app.use(express.json({ limit:'32kb' }));
 app.use(express.static(path.join(__dirname, '../public')));
-
-app.get('/api/admin/session', (req, res) => res.json({ authenticated: validAdminSession(req), required: Boolean(adminPassword) || process.env.NODE_ENV === 'production' }));
-app.post('/api/admin/login', (req, res) => {
-  if (!adminPassword || !sessionSecret) return res.status(503).json({ error: 'Operator login is not configured.' });
-  const ip = req.ip || 'unknown';
-  const attempt = loginAttempts.get(ip) || { count: 0, lockedUntil: 0 };
-  if (attempt.lockedUntil > Date.now()) return res.status(429).json({ error: 'Too many sign-in attempts. Try again in 15 minutes.' });
-  if (!safeEqual(String(req.body?.password || ''), adminPassword)) {
-    attempt.count += 1;
-    if (attempt.count >= 8) { attempt.count = 0; attempt.lockedUntil = Date.now() + 15 * 60 * 1000; }
-    loginAttempts.set(ip, attempt);
-    return res.status(401).json({ error: 'That password did not match.' });
-  }
-  loginAttempts.delete(ip);
-  const expires = String(Date.now() + 8 * 60 * 60 * 1000);
-  const signature = crypto.createHmac('sha256', sessionSecret).update(expires).digest('hex');
-  res.setHeader('Set-Cookie', `atm_admin=${expires}.${signature}; HttpOnly; SameSite=Strict; Path=/; Max-Age=28800${process.env.NODE_ENV === 'production' ? '; Secure' : ''}`);
-  res.json({ authenticated: true });
+app.get('/api/config', (_req,res) => res.json({ mode:'demo', database:'sqlite', payments:'simulated', deviceId, adminRequired:Boolean(adminPassword)||process.env.NODE_ENV==='production' }));
+app.get('/api/admin/session', (req,res) => res.json({ authenticated:validAdmin(req) }));
+app.post('/api/admin/login', (req,res) => {
+  if (!adminPassword || !sessionSecret) return res.status(503).json({ error:'Operator login is not configured.' });
+  const ip=req.ip||'unknown'; const record=attempts.get(ip)||{count:0,lockedUntil:0};
+  if(record.lockedUntil>Date.now()) return res.status(429).json({error:'Too many attempts. Try again in 15 minutes.'});
+  if(!safeEqual(req.body?.password||'',adminPassword)) { record.count++; if(record.count>=8){record.count=0;record.lockedUntil=Date.now()+900000;} attempts.set(ip,record); return res.status(401).json({error:'Password did not match.'}); }
+  attempts.delete(ip); const expires=String(Date.now()+8*60*60*1000); const signature=crypto.createHmac('sha256',sessionSecret).update(expires).digest('hex');
+  res.setHeader('Set-Cookie',`atm_admin=${expires}.${signature}; HttpOnly; SameSite=Strict; Path=/; Max-Age=28800${process.env.NODE_ENV==='production'?'; Secure':''}`); res.json({authenticated:true});
 });
-app.post('/api/admin/logout', (_req, res) => { res.setHeader('Set-Cookie', 'atm_admin=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0'); res.json({ ok: true }); });
-app.get('/api/config', (req, res) => res.json({
-  adminRequired: Boolean(adminPassword) || process.env.NODE_ENV === 'production',
-  database: isMemoryMode ? 'demo' : 'supabase',
-  payments: razorpay ? 'razorpay' : (isDemoPayment ? 'demo' : 'unconfigured'),
-  razorpayKeyId: process.env.RAZORPAY_KEY_ID || null,
-  deviceId: memory.device.device_id,
-  storeName: process.env.STORE_NAME || 'MEDI•MATE',
-}));
-app.get('/api/overview', requireAdmin, asyncRoute(async (req, res) => {
-  const [items, orders] = await Promise.all([inventoryList(), orderList(100)]);
-  const paid = orders.filter((o) => ['paid', 'dispensing', 'completed'].includes(o.status));
-  res.json({ inventory: items, orders: orders.slice(0, 12), device: memory.device, metrics: {
-    activeSkus: items.filter((i) => i.active).length,
-    unitsInStock: items.reduce((sum, item) => sum + Number(item.stock), 0),
-    lowStock: items.filter((i) => Number(i.stock) <= Number(i.min_stock)).length,
-    revenuePaise: paid.reduce((sum, order) => sum + Number(order.amount_paise), 0),
-    todayOrders: orders.filter((o) => new Date(o.created_at).toDateString() === new Date().toDateString()).length,
-  } });
-}));
-app.get('/api/inventory', requireAdmin, asyncRoute(async (_req, res) => res.json(await inventoryList())));
-app.post('/api/inventory', requireAdmin, asyncRoute(async (req, res) => {
-  const { name, sku, category = 'Medicine', price_paise, stock = 0, min_stock = 0 } = req.body || {};
-  const cleanName = String(name || '').trim();
-  const cleanSku = String(sku || '').trim().toUpperCase();
-  const price = Number(price_paise);
-  const count = Number(stock);
-  const minimum = Number(min_stock);
-  if (!cleanName || cleanName.length > 80 || !/^[A-Z0-9-]{2,24}$/.test(cleanSku)) return res.status(400).json({ error: 'Enter a medicine name (max 80 characters) and SKU using 2–24 letters, numbers or hyphens.' });
-  if (!Number.isInteger(price) || price < 1 || !Number.isInteger(count) || count < 0 || !Number.isInteger(minimum) || minimum < 0) return res.status(400).json({ error: 'Price and stock values must be valid whole numbers.' });
-  const row = { id: `${cleanSku.toLowerCase()}-${id().slice(0, 6)}`, name: cleanName, category: String(category).trim().slice(0, 40) || 'Medicine', sku: cleanSku, price_paise: price, stock: count, min_stock: minimum, active: true, updated_at: nowIso() };
-  if (!db) {
-    if (memory.inventory.some((item) => item.sku === cleanSku)) return res.status(409).json({ error: 'That SKU already exists.' });
-    memory.inventory.push(row); return res.status(201).json(row);
-  }
-  const { data, error } = await db.from('inventory').insert(row).select().single();
-  if (error) return res.status(error.code === '23505' ? 409 : 400).json({ error: error.message });
-  res.status(201).json(data);
-}));
-app.patch('/api/inventory/:id', requireAdmin, asyncRoute(async (req, res) => {
-  const { stock, price_paise, min_stock, active } = req.body || {};
-  if (stock !== undefined && (!Number.isInteger(Number(stock)) || Number(stock) < 0 || Number(stock) > 100000)) return res.status(400).json({ error: 'Stock must be a whole number between 0 and 100,000.' });
-  if (price_paise !== undefined && (!Number.isInteger(Number(price_paise)) || Number(price_paise) < 1)) return res.status(400).json({ error: 'Price must be at least ₹0.01.' });
-  if (min_stock !== undefined && (!Number.isInteger(Number(min_stock)) || Number(min_stock) < 0 || Number(min_stock) > 100000)) return res.status(400).json({ error: 'Minimum stock must be a whole number between 0 and 100,000.' });
-  const patch = { updated_at: nowIso() };
-  for (const field of ['stock', 'price_paise', 'min_stock', 'active']) if (req.body[field] !== undefined) patch[field] = field === 'active' ? Boolean(req.body[field]) : Number(req.body[field]);
-  if (!db) {
-    const item = memory.inventory.find((i) => i.id === req.params.id);
-    if (!item) return res.status(404).json({ error: 'Medicine not found' });
-    Object.assign(item, patch); return res.json(item);
-  }
-  const { data, error } = await db.from('inventory').update(patch).eq('id', req.params.id).select().single();
-  if (error) return res.status(404).json({ error: error.message });
-  res.json(data);
-}));
-app.get('/api/orders/:id', asyncRoute(async (req, res) => {
-  const order = await findOrder(req.params.id);
-  if (!order) return res.status(404).json({ error: 'Payment link not found' });
-  const item = (await inventoryList()).find((i) => i.id === order.item_id);
-  res.json({ ...order, item_name: order.item_name || item?.name, item_sku: item?.sku });
-}));
-app.post('/api/orders/:id/checkout', asyncRoute(async (req, res) => {
-  const order = await findOrder(req.params.id);
-  if (!order) return res.status(404).json({ error: 'Order not found' });
-  if (order.status !== 'awaiting_payment') return res.status(409).json({ error: 'This payment link is no longer payable.' });
-  if (razorpay) {
-    const rpOrder = await razorpay.orders.create({ amount: Number(order.amount_paise), currency: 'INR', receipt: order.id.slice(0, 40), notes: { atm_order_id: order.id, item_name: order.item_name || '' } });
-    if (db) {
-      const { error } = await db.from('orders').update({ razorpay_order_id: rpOrder.id }).eq('id', order.id);
-      if (error) throw new Error(error.message);
-    } else order.razorpay_order_id = rpOrder.id;
-    return res.json({ mode: 'razorpay', key: process.env.RAZORPAY_KEY_ID, razorpayOrderId: rpOrder.id, amount: rpOrder.amount, currency: rpOrder.currency, name: process.env.STORE_NAME || 'MEDI•MATE', description: order.item_name || 'Medicine order', prefill: {} });
-  }
-  if (isDemoPayment) return res.json({ mode: 'demo', amount: order.amount_paise, currency: 'INR' });
-  res.status(503).json({ error: 'Payments are not configured. Add Razorpay credentials to enable checkout.' });
-}));
-app.post('/api/orders/:id/verify', asyncRoute(async (req, res) => {
-  const order = await findOrder(req.params.id);
-  if (!order) return res.status(404).json({ error: 'Order not found' });
-  if (order.status !== 'awaiting_payment') return res.json({ order });
-  if (razorpay) {
-    const { razorpay_order_id: rpOrderId, razorpay_payment_id: paymentId, razorpay_signature: signature } = req.body || {};
-    if (!rpOrderId || !paymentId || !signature) return res.status(400).json({ error: 'Payment confirmation is incomplete.' });
-    if (rpOrderId !== order.razorpay_order_id) return res.status(400).json({ error: 'Payment does not belong to this order.' });
-    const expected = crypto.createHmac('sha256', process.env.RAZORPAY_KEY_SECRET).update(`${rpOrderId}|${paymentId}`).digest('hex');
-    if (!safeEqual(signature, expected)) return res.status(400).json({ error: 'Payment verification failed.' });
-    const payment = await razorpay.payments.fetch(paymentId);
-    if (payment.order_id !== rpOrderId || payment.amount !== Number(order.amount_paise) || payment.currency !== 'INR' || payment.status !== 'captured') return res.status(402).json({ error: 'Payment is not confirmed yet. Please wait a moment and refresh.' });
-    const result = await finalizePayment(order.id, paymentId);
-    return res.json({ order: result });
-  }
-  if (!isDemoPayment) return res.status(503).json({ error: 'Payment verification is unavailable.' });
-  const result = await finalizePayment(order.id, `demo_${crypto.randomUUID()}`);
-  res.json({ order: result });
-}));
-app.post('/api/device/orders', asyncRoute(async (req, res) => {
-  if (!deviceAuthorized(req, res)) return;
-  const { itemId, quantity = 1 } = req.body || {};
-  const count = Number(quantity);
-  if (!Number.isInteger(count) || count < 1 || count > 5) return res.status(400).json({ error: 'Quantity must be from 1 to 5.' });
-  const item = (await inventoryList()).find((i) => i.id === itemId && i.active);
-  if (!item) return res.status(404).json({ error: 'Medicine not found or inactive.' });
-  if (Number(item.stock) < count) return res.status(409).json({ error: 'Not enough units in stock.' });
-  const order = await createOrder(item, count);
-  const base = process.env.APP_BASE_URL || `${req.protocol}://${req.get('host')}`;
-  res.status(201).json({ orderId: order.id, amountPaise: order.amount_paise, itemName: item.name, payUrl: `${base}/pay/${order.id}` });
-}));
-app.get('/api/device/state', asyncRoute(async (req, res) => {
-  if (!deviceAuthorized(req, res)) return;
-  if (req.query.deviceId !== memory.device.device_id) return res.status(404).json({ error: 'Unknown device' });
-  const items = await inventoryList();
-  let command;
-  if (!db) {
-    command = memory.commands.find((c) => c.device_id === memory.device.device_id && c.status === 'pending');
-    if (command) command.status = 'sent';
-  } else {
-    const { data, error } = await db.from('dispense_commands').select('*, orders(status)').eq('device_id', memory.device.device_id).eq('status', 'pending').order('created_at').limit(1).maybeSingle();
-    if (error) throw new Error(error.message);
-    command = data?.orders?.status === 'paid' ? data : null;
-    if (command) await db.from('dispense_commands').update({ status: 'sent', sent_at: nowIso() }).eq('id', command.id);
-  }
-  memory.device.online = true; memory.device.last_seen_at = nowIso();
-  if (db) await db.from('devices').upsert({ device_id: memory.device.device_id, name: memory.device.name, online: true, last_seen_at: memory.device.last_seen_at, firmware: req.query.firmware || 'unknown' });
-  res.json({ deviceId: memory.device.device_id, serverTime: nowIso(), inventory: items.map(({ id, sku, stock, price_paise, active }) => ({ id, sku, stock, price_paise, active })), dispense: command ? { commandId: command.id, orderId: command.order_id, itemId: command.item_id, quantity: command.quantity } : null });
-}));
-app.post('/api/device/commands/:id/result', asyncRoute(async (req, res) => {
-  if (!deviceAuthorized(req, res)) return;
-  const { success, message } = req.body || {};
-  const status = success ? 'completed' : 'failed';
-  if (!db) {
-    const command = memory.commands.find((c) => c.id === req.params.id && c.device_id === memory.device.device_id);
-    if (!command) return res.status(404).json({ error: 'Command not found' });
-    command.status = status; command.result_message = String(message || '').slice(0, 200); command.completed_at = nowIso();
-    const order = memory.orders.find((o) => o.id === command.order_id);
-    if (order) order.status = success ? 'completed' : 'dispensing_error';
-    return res.json({ ok: true });
-  }
-  const { data, error } = await db.from('dispense_commands').update({ status, result_message: String(message || '').slice(0, 200), completed_at: nowIso() }).eq('id', req.params.id).eq('device_id', memory.device.device_id).select('order_id').single();
-  if (error) return res.status(404).json({ error: error.message });
-  await db.from('orders').update({ status: success ? 'completed' : 'dispensing_error' }).eq('id', data.order_id);
-  res.json({ ok: true });
-}));
-app.get('/ESP32_SETUP.md', (_req, res) => res.sendFile(path.join(__dirname, '../ESP32_SETUP.md')));
-app.get('/pay/:id', (_req, res) => res.sendFile(path.join(__dirname, '../public/index.html')));
-app.get('*path', (_req, res) => res.sendFile(path.join(__dirname, '../public/index.html')));
-app.use((err, _req, res, _next) => {
-  console.error(err);
-  res.status(500).json({ error: 'Something went wrong. Please retry.', detail: process.env.NODE_ENV === 'production' ? undefined : err.message });
+app.get('/api/overview', requireAdmin, (_req,res) => {
+  const inventory=db.prepare('SELECT * FROM inventory ORDER BY name').all();
+  const orders=db.prepare(`SELECT o.*,i.name AS item_name,i.sku AS item_sku FROM orders o JOIN inventory i ON i.id=o.item_id ORDER BY o.created_at DESC LIMIT 20`).all();
+  const metrics=db.prepare(`SELECT (SELECT count(*) FROM inventory WHERE active=1) activeSkus,
+    (SELECT coalesce(sum(stock),0) FROM inventory) unitsInStock,
+    (SELECT count(*) FROM inventory WHERE stock<=min_stock) lowStock,
+    (SELECT coalesce(sum(amount_paise),0) FROM orders WHERE status IN ('paid','dispensing','completed') AND date(paid_at)=date('now','localtime')) revenuePaise,
+    (SELECT count(*) FROM orders WHERE date(created_at)=date('now','localtime')) todayOrders`).get();
+  const device=db.prepare('SELECT * FROM devices WHERE device_id=?').get(deviceId);
+  res.json({ inventory, orders, device:{...device,name:device?.name||'Pune · Main unit'}, metrics });
 });
-app.listen(port, '0.0.0.0', () => console.log(`Medicine ATM dashboard listening on 0.0.0.0:${port} · ${isMemoryMode ? 'demo database' : 'Supabase'} · ${razorpay ? 'Razorpay' : isDemoPayment ? 'demo checkout' : 'payments not configured'}`));
+app.get('/api/inventory', requireAdmin, (_req,res)=>res.json(db.prepare('SELECT * FROM inventory ORDER BY name').all()));
+app.post('/api/inventory', requireAdmin, (req,res)=>{
+  const name=String(req.body?.name||'').trim(); const sku=String(req.body?.sku||'').trim().toUpperCase(); const category=String(req.body?.category||'Medicine').trim().slice(0,40)||'Medicine';
+  const price=Number(req.body?.price_paise); const stock=Number(req.body?.stock??0); const minStock=Number(req.body?.min_stock??0);
+  if(!name||name.length>80||!/^[A-Z0-9-]{2,24}$/.test(sku)) return res.status(400).json({error:'Enter a name and SKU (2–24 letters, numbers or hyphens).'});
+  if(!Number.isInteger(price)||price<1||!Number.isInteger(stock)||stock<0||!Number.isInteger(minStock)||minStock<0) return res.status(400).json({error:'Enter a valid price and whole-number stock values.'});
+  const row={id:`${sku.toLowerCase()}-${makeId().slice(0,6)}`,name,category,sku,price_paise:price,stock,min_stock:minStock,updated_at:now()};
+  try { db.prepare('INSERT INTO inventory(id,name,category,sku,price_paise,stock,min_stock,updated_at) VALUES (@id,@name,@category,@sku,@price_paise,@stock,@min_stock,@updated_at)').run(row); res.status(201).json(row); }
+  catch(error){res.status(error.code==='SQLITE_CONSTRAINT_UNIQUE'?409:400).json({error:error.code==='SQLITE_CONSTRAINT_UNIQUE'?'That SKU already exists.':error.message});}
+});
+app.patch('/api/inventory/:id', requireAdmin, (req,res)=>{
+  const current=readItem(req.params.id); if(!current) return res.status(404).json({error:'Medicine not found.'});
+  const patch={ stock:req.body?.stock===undefined?current.stock:Number(req.body.stock), price_paise:req.body?.price_paise===undefined?current.price_paise:Number(req.body.price_paise), min_stock:req.body?.min_stock===undefined?current.min_stock:Number(req.body.min_stock), active:req.body?.active===undefined?current.active:(req.body.active?1:0), updated_at:now() };
+  if(!Number.isInteger(patch.stock)||patch.stock<0||!Number.isInteger(patch.price_paise)||patch.price_paise<1||!Number.isInteger(patch.min_stock)||patch.min_stock<0) return res.status(400).json({error:'Price must be positive; stock values must be whole numbers zero or greater.'});
+  db.prepare('UPDATE inventory SET stock=@stock,price_paise=@price_paise,min_stock=@min_stock,active=@active,updated_at=@updated_at WHERE id=@id').run({...patch,id:req.params.id});
+  res.json(readItem(req.params.id));
+});
+app.post('/api/device/orders', (req,res)=>{
+  if(!requireDevice(req,res)) return;
+  const itemId=String(req.body?.itemId||''); const quantity=Number(req.body?.quantity??1);
+  if(!Number.isInteger(quantity)||quantity<1||quantity>5) return res.status(400).json({error:'Quantity must be from 1 to 5.'});
+  try { const order=createOrder(itemId,quantity); const base=process.env.APP_BASE_URL||`${req.protocol}://${req.get('host')}`; res.status(201).json({orderId:order.id,amountPaise:order.amount_paise,itemName:order.item_name,payUrl:`${base}/pay/${order.id}`}); }
+  catch(error){res.status(error.status||500).json({error:error.message});}
+});
+app.get('/api/device/state', (req,res)=>{
+  if(!requireDevice(req,res)) return;
+  if(req.query.deviceId!==deviceId) return res.status(404).json({error:'Unknown device.'});
+  const timestamp=now();
+  const transaction=db.transaction(()=>{
+    db.prepare('INSERT INTO devices(device_id,name,last_seen_at,firmware) VALUES (?,?,?,?) ON CONFLICT(device_id) DO UPDATE SET last_seen_at=excluded.last_seen_at,firmware=excluded.firmware').run(deviceId,'Pune · Main unit',timestamp,String(req.query.firmware||'unknown'));
+    const command=db.prepare(`SELECT c.* FROM dispense_commands c JOIN orders o ON o.id=c.order_id WHERE c.device_id=? AND c.status='pending' AND o.status='paid' ORDER BY c.created_at LIMIT 1`).get(deviceId);
+    if(command) db.prepare("UPDATE dispense_commands SET status='sent',sent_at=? WHERE id=?").run(timestamp,command.id);
+    return command;
+  });
+  const command=transaction();
+  const inventory=db.prepare('SELECT id,sku,stock,price_paise,active FROM inventory ORDER BY sku').all();
+  res.json({deviceId,serverTime:timestamp,inventory,dispense:command?{commandId:command.id,orderId:command.order_id,itemId:command.item_id,quantity:command.quantity}:null});
+});
+app.post('/api/device/commands/:id/result', (req,res)=>{
+  if(!requireDevice(req,res)) return;
+  const success=Boolean(req.body?.success); const message=String(req.body?.message||'').slice(0,200); const completedAt=now();
+  const command=db.prepare('SELECT * FROM dispense_commands WHERE id=? AND device_id=?').get(req.params.id,deviceId);
+  if(!command) return res.status(404).json({error:'Command not found.'});
+  const transaction=db.transaction(()=>{
+    db.prepare('UPDATE dispense_commands SET status=?,result_message=?,completed_at=? WHERE id=?').run(success?'completed':'failed',message,completedAt,command.id);
+    db.prepare('UPDATE orders SET status=? WHERE id=?').run(success?'completed':'dispensing_error',command.order_id);
+  }); transaction(); res.json({ok:true});
+});
+app.get('/api/orders/:id', (req,res)=>{const order=readOrder(req.params.id); if(!order)return res.status(404).json({error:'Order not found.'});res.json(order);});
+app.post('/api/orders/:id/pay', (req,res)=>{try{res.json({order:payDemoOrder(req.params.id)});}catch(error){res.status(error.status||500).json({error:error.message});}});
+app.get('/pay/:id', (_req,res)=>res.sendFile(path.join(__dirname,'../public/index.html')));
+app.get('/ESP32_SETUP.md', (_req,res)=>res.sendFile(path.join(__dirname,'../ESP32_SETUP.md')));
+app.get('*path', (_req,res)=>res.sendFile(path.join(__dirname,'../public/index.html')));
+app.use((error,_req,res,_next)=>{console.error(error);res.status(500).json({error:'Something went wrong. Please retry.',detail:process.env.NODE_ENV==='production'?undefined:error.message});});
+app.listen(port,'0.0.0.0',()=>console.log(`Medicine ATM demo listening on 0.0.0.0:${port} · SQLite: ${databasePath}`));
