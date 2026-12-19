@@ -16,7 +16,7 @@ const esc = (value='') => String(value).replace(/[&<>"']/g, (c) => ({'&':'&amp;'
 const rupees = (paise=0) => `₹${(Number(paise)/100).toLocaleString('en-IN',{minimumFractionDigits:2,maximumFractionDigits:2})}`;
 const timeAgo = (date) => { if (!date) return 'No heartbeat yet'; const seconds = Math.max(0,Math.floor((Date.now()-new Date(date))/1000)); return seconds < 60 ? `${seconds}s ago` : seconds < 3600 ? `${Math.floor(seconds/60)}m ago` : `${Math.floor(seconds/3600)}h ago`; };
 const dateTime = (date) => new Intl.DateTimeFormat('en-IN',{day:'2-digit',month:'short',hour:'2-digit',minute:'2-digit'}).format(new Date(date));
-const navItems=[['overview','Overview','grid'],['inventory','Inventory','box'],['orders','Orders & payments','receipt']];
+const navItems=[['overview','Overview','grid'],['inventory','Inventory','box'],['orders','Transactions','receipt']];
 let config=null, data=null, currentPage='overview', filterText='', activePayId=null, payPoll=null, refreshTimer=null, toastTimer;
 
 async function api(url, options={}) {
